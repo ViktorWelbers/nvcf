@@ -30,7 +30,7 @@ are listed in the generated [reference](REFERENCE.md).
 | CRIU capture | Checkpoints the processes themselves with CRIU and the CUDA checkpoint API; a restore resumes them. |
 | restore | Starting a pod from a checkpoint instead of cold. |
 | cold start | A start with no checkpoint: download, load, compile. |
-| abandoned | A function status, not a record state: a CRIU capture still `verifying` (no restore of it has served yet) whose namespace is removed or terminating, so nothing can verify it. The agent marks its record `abandonedAt` and leaves it `verifying` (`internal/agent/verify_abandoned.go` `resolveAbandonedVerifies`; `namespaceGone` in `internal/agent/criu_group.go` treats a namespace with a deletion timestamp as gone). |
+| abandoned | A record state: a CRIU capture that was `verifying` (no restore of it had served) whose namespace ended: removed, terminating, or created again under the same name after the capture started. Nothing can verify it. It does not spend a capture attempt; `abandonedCaptures` counts it, up to 3 (`internal/agent/verify_abandoned.go`). |
 | placeholder | The pod a CRIU restore runs into: same spec as the captured pod, its main container waiting until the agent restores the captured processes into it. |
 | rootfs diff | The captured container's writable layer, saved as `rootfs-diff.tar` and replayed into the placeholder before CRIU restores the processes. |
 | replay mounts | The contents of `/dev/shm`, `/opt/nvsnap` and the pod's disk-backed emptyDir mounts, saved with the checkpoint and written back before restore; a memory-backed emptyDir is a tmpfs CRIU saves itself (`internal/agent/replay_mounts.go`). |
@@ -66,7 +66,7 @@ background.
 | volume pair | The `rwx-<hash>` volume a capture is written to and the `rox-<hash>` read-only volume restores mount, made from it by promotion. |
 | promotion | Turning a written `rwx-` volume into its read-only `rox-` twin (by snapshot or by a shared read-only attach, depending on storage). |
 | L3 | Peer fetch: another agent that holds the checkpoint sends it over HTTP; every node that restores becomes a peer. |
-| rails tier | Opt-in fetch between L1 and L2: bedrock-peer copies the checkpoint from nodes that hold it over the nodes' RDMA NICs. Each node has one rails pod that claims its NICs through DRA, serves its checkpoints and runs its own fetches; it stays while a fetch has claimed it. |
+| rails tier | Opt-in fetch between L1 and L2: nvstor-peer copies the checkpoint from nodes that hold it over the nodes' RDMA NICs, either from a rails pod per node or, with `agent.rails.nicMode: resource`, first inside pods that already hold the NICs. Modes: [ARCHITECTURE.md §6](ARCHITECTURE.md#6-where-bytes-live-and-how-they-move). |
 | L4 | An object-store bucket shared between clusters (cross-cluster replication of cachedir captures, `internal/agent/replication.go`). |
 
 ## Models and caches

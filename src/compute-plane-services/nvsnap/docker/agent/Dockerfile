@@ -45,7 +45,7 @@ RUN gcc -O2 -o /src/nvsnap-cuda-checkpoint /src/nvsnap-cuda-checkpoint.c \
 # at the x86_64 target and cannot be read when building for arm64).
 FROM --platform=$BUILDPLATFORM nvidia/cuda:13.0.3-devel-ubuntu22.04 AS cuda-headers
 FROM rockylinux:8 AS gpushare-builder
-RUN dnf -y install gcc make rdma-core-devel && dnf clean all
+RUN dnf -y install gcc make rdma-core-devel ucx-devel && dnf clean all
 COPY --from=cuda-headers /usr/local/cuda/include/cuda.h /cuda/include/cuda.h
 COPY --from=cuda-headers /usr/local/cuda/include/nvml.h /cuda/include/nvml.h
 # Sources only: binaries from a local build would look up to date to make
@@ -61,7 +61,7 @@ RUN make -C /src/gpushare CUDA_INC=/cuda/include && \
 # --build-context criu-src=<dir> (scripts/build-agent.sh).
 FROM ubuntu:22.04 AS criu-fetch
 ARG NVSNAP_CRIU_REPO=https://github.com/balajinvda/criu.git
-ARG NVSNAP_CRIU_REF=95b7728d05a17f68454fcb880b5de3fa09b76b93
+ARG NVSNAP_CRIU_REF=27fddf7030a77516e873be55c02401cb94ccc44b
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
 RUN git init -q /criu-src && \
     git -C /criu-src fetch --depth 1 "$NVSNAP_CRIU_REPO" "$NVSNAP_CRIU_REF" && \

@@ -30,10 +30,11 @@ import (
 
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/containerd"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/criu/mountinfo"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 )
 
@@ -133,13 +134,12 @@ func addSourcePodIPToPlaceholderLo(placeholderPID int, podIP string) error {
 	netnsPath := fmt.Sprintf("/proc/%d/ns/net", placeholderPID)
 	cmd := exec.Command("nsenter", "--net="+netnsPath, "--", //nolint:gosec // args are internally constructed (PIDs/paths), not user input
 		"ip", "addr", "add", podIP+"/"+prefix, "dev", "lo")
-	out, err := cmd.CombinedOutput()
+	err := runCaptured(context.Background(), "ip", "addr-add", cmd)
 	if err != nil {
-		s := string(out)
 		// Idempotent: already-added is fine if a previous restore set it up.
-		if !strings.Contains(s, "File exists") {
-			return fmt.Errorf("ip addr add %s/%s dev lo (netns of %d): %w (%s)",
-				podIP, prefix, placeholderPID, err, s)
+		if !errorHasToolCode(err, codeAddrExists) {
+			return fmt.Errorf("ip addr add %s/%s dev lo (netns of %d): %w",
+				podIP, prefix, placeholderPID, err)
 		}
 	}
 	return nil
@@ -161,14 +161,18 @@ type RestoreRequest struct {
 	// driver reports every pod restored.
 	GPUShareFabricSession string `json:"gpushareFabricSession,omitempty"`
 	InetAddrMap           string `json:"inetAddrMap,omitempty"`
-	// GroupRestoreSpanMS is the restore span the driver hands every GPU
-	// rank of a group restore, for one clock budget (groupSpanBudget):
-	// the slowest rank's last restore, or -1 when a rank has none.
-	GroupRestoreSpanMS int64 `json:"groupRestoreSpanMs,omitempty"`
-	// GroupRestoreSpanLearned is whether GroupRestoreSpanMS is the
-	// cluster's learned span (restore_span_learned.go), which each rank's
-	// estimate bounds.
-	GroupRestoreSpanLearned bool `json:"groupRestoreSpanLearned,omitempty"`
+	// ServiceAddresses are the Service cluster addresses among
+	// InetAddrMap's old ones: CRIU moves their captured sockets, and no
+	// NAT rule is installed for them (instanceNATRules).
+	ServiceAddresses []string `json:"serviceAddresses,omitempty"`
+	// HostAliases are the captured instance's DNS names with the new pods'
+	// addresses, written into the placeholder's /etc/hosts before the
+	// processes resume (restore_hostnames.go).
+	HostAliases []hostAlias `json:"hostAliases,omitempty"`
+	// GroupRestoreClockBudgetMS is the clock budget the driver hands every
+	// GPU rank of a group restore, the same for all of them
+	// (groupClockBudget); 0 for a companion. A GPU rank takes it as given.
+	GroupRestoreClockBudgetMS int64 `json:"groupRestoreClockBudgetMs,omitempty"`
 
 	// PlaceholderContainerName picks the container in a multi-container
 	// placeholder pod; empty takes the first one.
@@ -177,6 +181,28 @@ type RestoreRequest struct {
 	// before the restore. Needed for a placeholder the webhook made from
 	// the workload's own pod: it is not privileged, so it cannot do it.
 	ReservePIDs bool `json:"reservePids,omitempty"`
+	// PlaceholderPodUID, when set, binds the restore to that pod: a
+	// placeholder container of another pod under the same name (replaced
+	// since) is refused (errPlaceholderReplaced).
+	PlaceholderPodUID string `json:"placeholderPodUid,omitempty"`
+}
+
+// errPlaceholderReplaced marks a restore refused before anything ran: the
+// container found under the placeholder's name is not the pod the request
+// names.
+var errPlaceholderReplaced = report.Sentinel(report.NewCode("PLACEHOLDER_REPLACED"), report.Msg("the placeholder container is not the pod's the restore was asked for"))
+
+// placeholderOfPod refuses a placeholder container that is not pod uid's
+// (by its runtime label); without uid any is taken. A container without
+// the label is refused: it cannot be told.
+func placeholderOfPod(info *containerd.ContainerInfo, uid string) error {
+	if uid == "" {
+		return nil
+	}
+	if got := info.Labels["io.kubernetes.pod.uid"]; got != uid {
+		return fmt.Errorf("%w: it is of pod uid %q, not %q", errPlaceholderReplaced, got, uid)
+	}
+	return nil
 }
 
 // RestoreResult is the result of a restore operation
@@ -322,6 +348,8 @@ func (a *Agent) Restore(ctx context.Context, req RestoreRequest) (*RestoreResult
 	if err := validPathSegment("checkpointId", req.CheckpointID); err != nil {
 		return nil, err
 	}
+	// The tool logs of the restore go with its checkpoint.
+	ctx = toollog.WithRecord(ctx, req.CheckpointID)
 
 	ctx, span := tracing.Tracer().Start(ctx, "restore.full")
 	defer span.End()
@@ -345,8 +373,7 @@ func (a *Agent) Restore(ctx context.Context, req RestoreRequest) (*RestoreResult
 	if a.config.CatalogURL != "" {
 		ensureStart := time.Now()
 		if err := a.EnsureLocal(ctx, req.CheckpointID); err != nil {
-			span.RecordError(err)
-			span.SetStatus(codes.Error, "ensure-local cascade failed")
+			spanFailed(span, report.Join(report.Msg("ensure-local cascade failed"), report.SafeOf(err, codeInternal)))
 			return nil, fmt.Errorf("%w: ensure-local cascade failed: %w", errCheckpointUnavailable, err)
 		}
 		log.WithField("ensureLocalElapsed", time.Since(ensureStart).String()).
@@ -378,6 +405,7 @@ func (a *Agent) Restore(ctx context.Context, req RestoreRequest) (*RestoreResult
 	var placeholderInfo *containerd.ContainerInfo
 	joinNs := make(map[string]string)
 	placeholderMntnsPID := 0
+	var placeholderStart uint64
 
 	if req.PlaceholderPodName != "" && req.PlaceholderNamespace != "" {
 		log.Info("Looking for placeholder container to restore into")
@@ -386,14 +414,24 @@ func (a *Agent) Restore(ctx context.Context, req RestoreRequest) (*RestoreResult
 		if findErr != nil {
 			return nil, fmt.Errorf("failed to find placeholder container: %w", findErr)
 		}
+		if err := placeholderOfPod(placeholderInfo, req.PlaceholderPodUID); err != nil {
+			return nil, err
+		}
+		// The placeholder as found: its start time tells it from a later
+		// process given its pid, for the names written into it.
+		if len(req.HostAliases) > 0 {
+			if placeholderStart, err = procStartTime(hostNamesProcBase(), int(placeholderInfo.PID)); err != nil {
+				return nil, fmt.Errorf("restore: the placeholder's start time: %w", err)
+			}
+		}
 		log = log.WithFields(logrus.Fields{
 			"placeholderId":  placeholderInfo.ID[:12],
 			"placeholderPid": placeholderInfo.PID,
 		})
 		log.Info("Found placeholder container")
 		if req.ReservePIDs {
-			if out, err := exec.CommandContext(ctx, "nsenter", criuReservePIDArgs(int(placeholderInfo.PID))...).CombinedOutput(); err != nil { //nolint:gosec // fixed command; the pid comes from the runtime
-				return nil, fmt.Errorf("reserve the pid range: %w (%s)", err, strings.TrimSpace(string(out)))
+			if err := runCaptured(ctx, "nsenter", "reserve-pids", exec.CommandContext(ctx, "nsenter", criuReservePIDArgs(int(placeholderInfo.PID))...)); err != nil { //nolint:gosec // fixed command; the pid comes from the runtime
+				return nil, fmt.Errorf("reserve the pid range: %w", err)
 			}
 		}
 
@@ -424,6 +462,17 @@ func (a *Agent) Restore(ctx context.Context, req RestoreRequest) (*RestoreResult
 		// to the dump-time pod address (restore_address.go).
 		req.InetAddrMap = a.restoreSourceAddress(ctx, placeholderMntnsPID, req.PlaceholderNamespace, req.PlaceholderPodName,
 			metadata.SourcePodIP, req.InetAddrMap, log)
+
+		// The captured instance's names lead to the new pods, and stay
+		// there when kubelet rewrites the pod's /etc/hosts. A restore that
+		// cannot write them would leave the processes reaching the
+		// captured instance by name, so it fails instead.
+		if err := a.pointRestoredHostNames(hostNamesProcBase(), placeholderMntnsPID, placeholderStart, req.HostAliases, log); err != nil {
+			return nil, fmt.Errorf("restore: point the captured instance's names at the new pods: %w", err)
+		}
+		if len(req.HostAliases) > 0 {
+			log.WithField("hostAliases", req.HostAliases).Info("restore: captured instance's names point at the new pods")
+		}
 
 		// Pre-create parent dirs of every path-bound unix socket the dump
 		// captured. Their tmpfs (/var/run, /tmp) is inside the container's
@@ -491,15 +540,21 @@ func (a *Agent) Restore(ctx context.Context, req RestoreRequest) (*RestoreResult
 	// applies. The shared placeholder prep above (pod-IP alias, unix-sk
 	// dirs, rootfs-diff + mount replay) has already run.
 	if metadata.CapturePath == CapturePathCRIUV2 {
-		return a.restoreV2(ctx, &metadata, checkpointDir, placeholderInfo, startTime, restoreV2Group{
-			Session: req.GPUShareFabricSession, InetAddrMap: req.InetAddrMap,
-			Namespace: req.PlaceholderNamespace, Pod: req.PlaceholderPodName,
-			SpanMS: req.GroupRestoreSpanMS, SpanLearned: req.GroupRestoreSpanLearned,
-		}, log)
+		return a.restoreV2(ctx, &metadata, checkpointDir, placeholderInfo, startTime, restoreV2GroupOf(req), log)
 	}
 
 	// Every checkpoint this agent writes is criu-v2 (Checkpoint stamps
 	// metadata.CapturePath). Images from the retired go-criu engine are not
 	// restorable by this build.
 	return nil, fmt.Errorf("checkpoint %s has capturePath %q; only %q is supported", req.CheckpointID, metadata.CapturePath, CapturePathCRIUV2)
+}
+
+// restoreV2GroupOf is a restore request's part in a group restore, as
+// restoreV2 takes it.
+func restoreV2GroupOf(req RestoreRequest) restoreV2Group {
+	return restoreV2Group{
+		Session: req.GPUShareFabricSession, InetAddrMap: req.InetAddrMap, ServiceAddresses: req.ServiceAddresses,
+		Namespace: req.PlaceholderNamespace, Pod: req.PlaceholderPodName,
+		ClockBudget: time.Duration(req.GroupRestoreClockBudgetMS) * time.Millisecond,
+	}
 }

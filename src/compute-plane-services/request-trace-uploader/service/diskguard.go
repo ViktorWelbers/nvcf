@@ -180,13 +180,13 @@ func unbatched(seg journal.Segment) bool {
 	return true
 }
 
-// spoolSegments is what the disk guard may evict: closed segments that are
-// not in any batch, oldest first by the guard. The active (highest index)
-// segment of each prefix is never listed.
+// spoolSegments is what the disk guard may evict: closed segments and side
+// files that are not in any batch, oldest first by the guard. The active
+// (highest index) segment of each segment prefix is never listed.
 type spoolSegments struct{ u *Uploader }
 
 func (s spoolSegments) Evictable() ([]diskguard.Candidate, error) {
-	scan, err := segment.ScanDir(s.u.cfg.SourceDir, s.u.cfg.Prefixes())
+	scan, err := segment.ScanFamilies(s.u.cfg.SourceDir, s.u.families())
 	if err != nil {
 		return nil, fmt.Errorf("scan the spool: %w", err)
 	}
@@ -441,6 +441,9 @@ func (u *Uploader) giveUp(id string) error {
 		if syncErr != nil && !errors.Is(syncErr, journalfs.ErrNotSynced) {
 			return syncErr
 		}
+		u.stateMu.Lock()
+		delete(u.solo, id)
+		u.stateMu.Unlock()
 		for _, lane := range lanes {
 			u.metrics.Add(telemetry.SegmentsGivenUp, 1, telemetry.Labels{"destination": lane})
 			slog.Warn("held destination gave up a segment to free the spool", "segment", seg.Index, "destination", lane)

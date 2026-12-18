@@ -74,10 +74,12 @@ the column below is that status, corrected where the code disagrees.
 |---|---|---|
 | [GPUSHARE.md](design/GPUSHARE.md) | How multi-GPU workloads are checkpointed: the gpushare shim, its chunk store, limits, validation | Integration section checked 2026-10-21; predates the rootfs-diff archive and placeholder model landings |
 | [STOP-THE-WORLD-CAPTURE.md](design/STOP-THE-WORLD-CAPTURE.md) | Why an instance is frozen as a whole for a capture, and how | Built (`internal/agent/group_freeze.go`) |
+| [NAMESPACE-CAPTURE-V2.md](design/NAMESPACE-CAPTURE-V2.md) | How a function namespace's pods are captured and restored as one unit, with no controller or engine branches: membership, edge hold, slots, restore session | Always on for CRIU deployments; `agent.namespaceCapture` tunes it (`internal/nscapture`) |
 | [CRIU-CAPTURE-FALLBACK.md](design/CRIU-CAPTURE-FALLBACK.md) | What happens when a CRIU capture fails: one attempt per agent release, every member's error kept, MPTCP refused before the freeze | Partly built (§3 of the note) |
 | [RAILS-FETCH-CONCURRENCY.md](design/RAILS-FETCH-CONCURRENCY.md) | How rails transfers run concurrently: one rails pod per node that serves and fetches, source ranking, small checkpoints over HTTP | Built (`internal/agent/rails_fetch.go`, `rails_serve.go`, `rails_jobs.go`) |
 | [NIXL-PAUSE.md](design/NIXL-PAUSE.md) | How a disaggregated vLLM pod with NIXL KV over RDMA is captured: the opt-in, nixl-pause before the suspend, nixl-resume after the restore | Built, behind `webhook.nixlPause.enabled` (`internal/agent/gpushare_nixl.go`) |
 | [RESTORE-POD-ADDRESS.md](design/RESTORE-POD-ADDRESS.md) | How a restored pod keeps its captured address, and the guards against an address another pod holds | Built, behind `agent.restoreCapturedAddress` (`internal/agent/restore_address.go`) |
+| [IDENTITY-RESTORE.md](design/IDENTITY-RESTORE.md) | How a Dynamo worker that shares its etcd with other workers is captured alone and restored as its own etcd identity | Built, behind `agent.identityRestore.enabled`; not yet run on hardware (`internal/agent/identity_etcd.go`) |
 | [RESTORE-CLOCK-GPU-RELOAD.md](design/RESTORE-CLOCK-GPU-RELOAD.md) | How a restored process's clocks are kept consistent across the GPU reload | In use |
 | [GROUP-TEARDOWN.md](design/GROUP-TEARDOWN.md) | Why a restored multi-node group's pods are held until every rank has exited, and how | Built, not yet measured on a cluster (`internal/agent/teardown_barrier.go`, `cmd/nvsnap-idle`) |
 | [FAILURE-VISIBILITY.md](design/FAILURE-VISIBILITY.md) | How a failed capture or restore, or a cold start nvsnap chose, becomes visible: scraping, per-function failure history, alerts, test-run reports | Proposed; §1 built |
@@ -115,6 +117,7 @@ the column below is that status, corrected where the code disagrees.
 
 The rules for adding to these documents are in [AGENTS.md](AGENTS.md).
 A new document goes into this index in the same commit that adds it.
+`CLAUDE.md` is exempt: it only imports AGENTS.md for Claude Code.
 `make check-docs` (and the `nvsnap docs` workflow) fails on a broken link,
 heading anchor or doc path, on a stale table of contents, on a
 REFERENCE.md that no longer matches the code, and on a figure that no longer

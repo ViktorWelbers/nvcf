@@ -62,6 +62,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/containerd"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -179,42 +180,51 @@ func procOwner(procBase string, pid int) (uid, gid int, err error) {
 // errSourceLeftSuspended marks a capture whose source workload could not
 // be resumed: it holds no GPU memory and serves nothing, while its pod
 // still reads Ready.
-var errSourceLeftSuspended = errors.New("gpushare: the source workload could not be resumed and stays suspended")
+var errSourceLeftSuspended = report.Sentinel(codeSourceLeftSuspended, report.Msg("gpushare: the source workload could not be resumed and stays suspended"))
 
 // errSourceLeftLocked marks a capture whose dump was killed before CRIU
 // released the workload's network lock (an nftables table in the pod's
 // network namespace, named by a run id only CRIU knew): the workload no
 // longer reaches its peers, and the caller replaces it.
-var errSourceLeftLocked = errors.New("criu: the dump was killed before it released the workload's network lock")
+var errSourceLeftLocked = report.Sentinel(codeSourceLeftLocked, report.Msg("criu: the dump was killed before it released the workload's network lock"))
 
 // sourceMustBeReplaced reports whether a capture left its source unusable
-// (suspended, or with its network locked): its pods are replaced.
+// (suspended, or with its network locked): its pods are replaced. A
+// peer's reply says so by its Code (peerFailure); a source that exited
+// while suspended (markWorkloadExited) is replaced too.
 func sourceMustBeReplaced(err error) bool {
-	return errors.Is(err, errSourceLeftSuspended) || errors.Is(err, errSourceLeftLocked)
+	return !sourceReplacementCode(err).IsZero()
 }
 
-// sourceMustBeReplacedText is sourceMustBeReplaced on an error's text, as
-// it comes back from another node's agent; a source that exited while
-// suspended (markWorkloadExited) is replaced too.
-func sourceMustBeReplacedText(s string) bool {
-	return strings.Contains(s, errSourceLeftSuspended.Error()) || strings.Contains(s, errSourceLeftLocked.Error()) ||
-		strings.Contains(s, errWorkloadExited.Error()) && strings.Contains(s, workloadExitedReplaced)
+// An exited workload can wrap the original suspension failure. Preserve
+// that more specific result across the peer boundary.
+func sourceReplacementCode(err error) report.Code {
+	switch {
+	case report.HasCode(err, codeWorkloadExitedReplaced):
+		return codeWorkloadExitedReplaced
+	case errors.Is(err, errSourceLeftSuspended):
+		return codeSourceLeftSuspended
+	case errors.Is(err, errSourceLeftLocked):
+		return codeSourceLeftLocked
+	default:
+		return report.Code{}
+	}
 }
 
 // runDump runs a CRIU dump (name args...) to its end, under its own
 // deadline rather than its caller's context: killed half-way, CRIU leaves
 // the workload stopped behind its network lock. A dump the deadline kills
 // is reported as errSourceLeftLocked.
-func runDump(ctx context.Context, deadline time.Duration, env []string, name string, args ...string) ([]byte, error) {
+func runDump(ctx context.Context, deadline time.Duration, env []string, name string, args ...string) error {
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deadline)
 	defer cancel()
 	cmd := exec.CommandContext(dctx, name, args...) //nolint:gosec // nsenter and CRIU, with arguments the agent builds
 	cmd.Env = env
-	out, err := cmd.CombinedOutput()
+	err := runCaptured(ctx, "criu", "dump", cmd)
 	if err != nil && dctx.Err() != nil {
-		return out, fmt.Errorf("%w (after %s): %w", errSourceLeftLocked, deadline, err)
+		return fmt.Errorf("%w (after %s): %w", errSourceLeftLocked, deadline, err)
 	}
-	return out, err
+	return err
 }
 
 // dumpV2Opts are the choices of one dumpV2.
@@ -248,6 +258,15 @@ type dumpV2Opts struct {
 	// snapshot was not taken fails. criuSaves names the mountpoints the
 	// dump saves itself, contents included (nil when it saves none).
 	Snapshot func(criuSaves map[string]bool) error
+	// ResetPeersOutside: CheckpointRequest.ResetPeersOutside. peerReset
+	// carries a reset's failure after a dump that killed its source out
+	// of the dump's own outcome: such a source is not resumed.
+	ResetPeersOutside []string
+	peerReset         *peerResetOutcome
+	// IdentityCheck runs once the container is frozen, before CRIU, and
+	// before the peer reset lists its connections; an error fails the
+	// dump before it runs (frozenIdentityCheck). nil for none.
+	IdentityCheck func() error
 	// nixlFence: the capture paused the NIXL KV connector, so its marker
 	// fences the checkpoint from agents that cannot resume it
 	// (pidNSMarkerName). dumpAroundSuspend sets it, through
@@ -272,8 +291,12 @@ func (a *Agent) dumpV2(ctx context.Context, containerInfo *containerd.ContainerI
 	// A process already gone here is the workload's exit too.
 	initStart, initGone := initialStart(procBase, hostPID)
 	dumped := false
+	var finishSource func(error)
 	defer func() {
 		retErr = dumpFailure(retErr, stoppedByDump(dumped, leaveRunning), procBase, hostPID, initStart, initGone)
+		if finishSource != nil {
+			finishSource(retErr)
+		}
 	}()
 
 	// 1. The tools run from the node bundle mounted read-only in the
@@ -291,12 +314,11 @@ func (a *Agent) dumpV2(ctx context.Context, containerInfo *containerd.ContainerI
 	// until the dump ends, for the next run of the agent should this one
 	// stop mid-dump (capture_marker.go).
 	if uid := containerInfo.Labels["io.kubernetes.pod.uid"]; uid != "" {
-		clearMarker, merr := a.markCapturing(captureMarker{Namespace: containerInfo.Labels["io.kubernetes.pod.namespace"],
-			Pod: containerInfo.Labels["io.kubernetes.pod.name"], UID: uid})
-		if merr != nil {
-			return nil, merr
+		finishSource, err = a.trackDumpSource(ctx, captureMarker{Namespace: containerInfo.Labels["io.kubernetes.pod.namespace"],
+			Pod: containerInfo.Labels["io.kubernetes.pod.name"], UID: uid}, o.Freeze != nil || fabricSession != "", log)
+		if err != nil {
+			return nil, err
 		}
-		defer clearMarker()
 	} else {
 		log.Warn("criu-v2: the container belongs to no pod; an agent restart mid-dump would not recover it")
 	}
@@ -376,16 +398,18 @@ func (a *Agent) dumpV2(ctx context.Context, containerInfo *containerd.ContainerI
 			return nil, fmt.Errorf("gpushare: give the workload its chunk store: %w", oerr)
 		}
 	}
+	o.peerReset = &peerResetOutcome{}
 	nixlPaused, dump := fencedDumpSteps(o, func(o dumpV2Opts) (ran, done bool, cleanup func(), err error) {
 		ran, done, cleanup, err = a.dumpPrepared(ctx, procBase, targetHostPID, checkpointDir, externals, leaveRunning, gsOn, o, log)
 		dumped = done
 		return ran, done, cleanup, err
 	})
-	return a.dumpAroundSuspend(ctx, a.sourceDumpFor(ctx, containerInfo, checkpointDir, o, sourceDump{
+	gs, err := a.dumpAroundSuspend(ctx, a.sourceDumpFor(ctx, containerInfo, checkpointDir, o, sourceDump{
 		on: gsOn, procBase: procBase, hostPID: hostPID, targetHostPID: targetHostPID, pids: gsPIDs, lib: gsLib,
 		toolText: tools.gpuToolText(), bundle: tools.version, fabric: fabric, fabricDir: fabricDir,
 		closeFabric: closeFabric, nixlPaused: nixlPaused, dump: dump,
 	}, log), log)
+	return gs, o.peerReset.fail(err)
 }
 
 // fencedDumpSteps returns a capture's sourceDump.nixlPaused and
@@ -454,7 +478,7 @@ type sourceDump struct {
 	rankNodes     int
 	checkpointDir string
 
-	suspend     func(ctx context.Context, hostPID int, pids []int, fabricDir string, log *logrus.Entry) (string, bool, error)
+	suspend     func(ctx context.Context, hostPID int, pids []int, fabricDir string, syncOpen time.Duration, log *logrus.Entry) (string, bool, error)
 	resume      func(ctx context.Context, hostPID int, pids []int, fabricDir string, syncOpen time.Duration, log *logrus.Entry) error
 	watchFaults func(log *logrus.Entry) *gpuFaultWatch
 	closeFabric func()
@@ -530,7 +554,15 @@ func (a *Agent) dumpAroundSuspend(ctx context.Context, d sourceDump, log *logrus
 			defer faults.close()
 		}
 		syncOpen = syncOpenFor(d.leaveRunning, d.syncOpenAsked, d.fabric, d.toolText, d.bundle, log)
-		gm, suspended, serr := d.suspend(ctx, d.hostPID, d.pids, d.fabricDir, log)
+		// Older tools accept --sync-open only on resume and reject the
+		// entire suspend command if given the option. Keep the resume
+		// hold when the tool lacks the extended command syntax.
+		suspendSync := syncOpen
+		if suspendSync > 0 && !strings.Contains(d.toolText, "--sync-open goes with resume or suspend") {
+			log.Warn("gpushare: this GPU tool cannot hold launches during suspend rollback")
+			suspendSync = 0
+		}
+		gm, suspended, serr := d.suspend(ctx, d.hostPID, d.pids, d.fabricDir, suspendSync, log)
 		if suspended {
 			// The source is stopped with its GPU memory released from
 			// here, even when the suspend's last step failed. The dump
@@ -660,7 +692,14 @@ func (a *Agent) dumpPrepared(ctx context.Context, procBase string, targetHostPID
 	// with the agent's own CRIU (pidns_capture.go).
 	// done is CRIU's completion, not the error: a marker that cannot be
 	// written after CRIU dumped the container is nvsnap's failure.
-	done, err = a.dumpPIDNamespace(ctx, procBase, targetHostPID, checkpointDir, externals, final, gsOn, hooks, log)
+	// A reset that cannot begin fails the dump before it runs, through
+	// the same tail as a failed dump (identity_peer_reset.go).
+	peerReset, err := a.beginPeerReset(o, targetHostPID, log)
+	if err == nil {
+		hooks.Frozen = frozenHooks(hooks.Frozen, peerReset.inventoryHook(procBase, targetHostPID))
+		done, err = a.dumpPIDNamespace(ctx, procBase, targetHostPID, checkpointDir, externals, final, gsOn, hooks, log)
+		o.peerReset.set(a.endPeerReset(ctx, peerReset, done, leaveRunning, checkpointDir))
+	}
 	if taken, serr := stopSnapshot(); err == nil && !taken {
 		err = snapshotNotTaken(serr)
 	}
@@ -676,7 +715,7 @@ func (a *Agent) dumpPrepared(ctx context.Context, procBase string, targetHostPID
 // dumpHooksFor is the pid-namespace dump's hooks for a capture's options
 // o, with freeze run before CRIU starts.
 func dumpHooksFor(o dumpV2Opts, freeze func() error) pidnsDumpHooks {
-	return pidnsDumpHooks{Before: freeze, FreezeCgroup: o.HeldCgroup, NIXLFence: o.nixlFence}
+	return pidnsDumpHooks{Before: freeze, FreezeCgroup: o.HeldCgroup, NIXLFence: o.nixlFence, Frozen: o.IdentityCheck}
 }
 
 // settleSource brings back a source whose GPU state a dump suspended,
@@ -696,17 +735,18 @@ func settleSource(suspended, leaveRunning, dumpFailed bool, resume func() error)
 	return nil
 }
 
-// syncOpenFor is the --sync-open of the source's resume: in place across
-// nodes, the resume holds the GPU launches until every node has resumed
-// (gpushare_fabric.go, fabricOpener). It declares that to the driver
-// (holdsOpen) before the suspend, so that the driver waits for this member.
-// Zero (no hold) on one node, for a dump that does not resume in place,
+// syncOpenFor is the --sync-open of the source's resume, and of its
+// suspend's own rollback. Across nodes, even a failed move holds the
+// GPU launches until every node has resumed
+// (gpushare_fabric.go, fabricOpener). It declares that to older drivers
+// (holdsOpen) before the suspend so they wait for this member too.
+// Zero (no hold) on one node,
 // when the driver did not ask for it (driverOpens: a driver from before the
 // open phase never answers, and the hold would only delay the engine by
 // gpushareSyncOpenWait and fail the capture), and with a tool from before
 // --sync-open; the last two are logged.
 func syncOpenFor(leaveRunning, driverOpens bool, fabric *fabricSessionDir, toolText, bundle string, log *logrus.Entry) time.Duration {
-	if !leaveRunning || fabric == nil {
+	if fabric == nil || (!leaveRunning && !driverOpens) {
 		return 0
 	}
 	if !driverOpens {
@@ -849,41 +889,6 @@ func nsPidOf(procBase string, pid int) (int, error) {
 		}
 	}
 	return 0, fmt.Errorf("no NSpid line for %d", pid)
-}
-
-func tailOfFile(path string, n int) string {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return "(no " + filepath.Base(path) + ")"
-	}
-	return tailOfText(string(b), n)
-}
-
-// tailOfText is tailOfFile on a log's content.
-func tailOfText(content string, n int) string {
-	lines := strings.Split(strings.TrimSpace(content), "\n")
-	// CRIU's first errors name the cause; the tail is how it gave up
-	// ("Unfreezing tasks", "Dumping FAILED"). Report both.
-	var first []string
-	for i, l := range lines {
-		if i >= len(lines)-n {
-			break
-		}
-		if strings.Contains(l, "Error (") {
-			first = append(first, l)
-			if len(first) == 3 {
-				break
-			}
-		}
-	}
-	if len(lines) > n {
-		lines = lines[len(lines)-n:]
-	}
-	tail := strings.Join(lines, " | ")
-	if len(first) > 0 {
-		return "first errors: " + strings.Join(first, " | ") + " ... " + tail
-	}
-	return tail
 }
 
 func criuSupportsDirectImageIO(help string) bool {
